@@ -1,0 +1,82 @@
+name: kernel-only
+
+# Build only the macOS 27.3 kernel collection for the Xiaomi Pad 8 Pro, on an Apple-silicon
+# GitHub runner (no data seed, no boot image): the disk and the payload are made elsewhere.
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile"
+        type: string
+        default: "macos-27.3-26C5035r"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-only-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  kernel:
+    runs-on: macos-26
+    timeout-minutes: 300
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 2bbb39dcee0cada3b04e41f0256d678e80667c5b
+          path: UniXNU
+          submodules: recursive
+
+      - name: tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja blacktop/tap/ipsw
+          { echo "/opt/homebrew/opt/llvm/bin"; echo "/opt/homebrew/opt/lld/bin"; } >> "$GITHUB_PATH"
+
+      - name: prepare device (macOS profile, local fixes)
+        run: |
+          cp device/macos/unixnu.lock device/unixnu.lock
+          device/scripts/apply-local-fixes.sh UniXNU
+
+      - name: defconfig + fetch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 UniXNU/unixnu defconfig piano_macos_defconfig -D device --os "${{ inputs.os }}"
+          python3 UniXNU/unixnu fetch -D device --os "${{ inputs.os }}"
+
+      - name: build kernel
+        run: |
+          set -o pipefail
+          python3 UniXNU/unixnu build kernel -D device --os "${{ inputs.os }}" 2>&1 | tee /tmp/kernel.log
+
+      - name: collect
+        if: always()
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/out/logs"
+          K=$(find UniXNU/out device/out -name 'kernel.macho' 2>/dev/null | head -3)
+          echo "found: $K"
+          for f in $K; do cp "$f" "$RUNNER_TEMP/out/$(basename $(dirname $f))-kernel.macho"; done
+          find UniXNU/out device/out -name '*.log' 2>/dev/null | head -80 | while read f; do
+            cp "$f" "$RUNNER_TEMP/out/logs/$(basename $(dirname $f))-$(basename $f)" 2>/dev/null || true
+          done
+          cp /tmp/kernel.log "$RUNNER_TEMP/out/logs/build-kernel.log" 2>/dev/null || true
+          ls -la "$RUNNER_TEMP/out" "$RUNNER_TEMP/out/logs" | head -40
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: piano-kernel
+          path: ${{ runner.temp }}/out
+          retention-days: 5
+          if-no-files-found: warn
